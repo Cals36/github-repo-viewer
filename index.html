@@ -1,0 +1,257 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Repo Viewer</title>
+<style>
+  :root {
+    --bg: #f2f4f8; --surface: #ffffff; --ink: #16213a; --muted: #5b6785;
+    --line: #d9deea; --accent: #3350e0; --accent-ink: #ffffff; --error: #b3261e;
+    color-scheme: light;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0f1424; --surface: #171e33; --ink: #e8ecf8; --muted: #93a0c2;
+      --line: #28324f; --accent: #7e92ff; --accent-ink: #0f1424; --error: #ff8a80;
+      color-scheme: dark;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--ink);
+    font: 16px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  main { max-width: 860px; margin: 0 auto; padding: 32px 20px 64px; }
+  h1 { font-size: 1.75rem; margin: 0 0 4px; letter-spacing: -0.01em; }
+  .sub { color: var(--muted); margin: 0 0 24px; }
+  form { display: flex; gap: 8px; margin-bottom: 24px; }
+  input, select, button { font: inherit; color: inherit; }
+  input, select {
+    background: var(--surface); border: 1px solid var(--line);
+    border-radius: 8px; padding: 10px 12px;
+  }
+  input[type="search"], #username { flex: 1; min-width: 0; }
+  button {
+    background: var(--accent); color: var(--accent-ink); border: 0;
+    border-radius: 8px; padding: 10px 18px; font-weight: 600; cursor: pointer;
+  }
+  :focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+  .profile {
+    display: flex; gap: 20px; align-items: center; flex-wrap: wrap;
+    background: var(--surface); border: 1px solid var(--line);
+    border-radius: 12px; padding: 20px; margin-bottom: 24px;
+  }
+  .profile img { width: 96px; height: 96px; border-radius: 50%; }
+  .profile h2 { margin: 0; font-size: 1.35rem; }
+  .profile .handle { color: var(--muted); margin: 0 0 6px; }
+  .profile p { margin: 4px 0; }
+  .stats { display: flex; gap: 20px; margin-top: 8px; flex-wrap: wrap; }
+  .stats b { display: block; font-size: 1.15rem; }
+  .stats span { color: var(--muted); font-size: 0.85rem; }
+  .tools { display: flex; gap: 8px; margin-bottom: 12px; }
+  ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
+  li a.repo {
+    display: block; background: var(--surface); border: 1px solid var(--line);
+    border-radius: 10px; padding: 14px 16px; color: inherit; text-decoration: none;
+  }
+  li a.repo:hover { border-color: var(--accent); }
+  .repo h3 { margin: 0 0 2px; font-size: 1.05rem; color: var(--accent); word-break: break-word; }
+  .repo p { margin: 0 0 8px; color: var(--muted); }
+  .meta { display: flex; gap: 16px; flex-wrap: wrap; font-size: 0.85rem; color: var(--muted); }
+  .dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 5px; background: var(--muted); }
+  .msg { padding: 16px; border: 1px dashed var(--line); border-radius: 10px; color: var(--muted); }
+  .msg.error { color: var(--error); border-color: var(--error); }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Repo Viewer</h1>
+  <p class="sub">Look up any GitHub user and browse their public repositories.</p>
+
+  <form id="search-form">
+    <input id="username" type="text" placeholder="GitHub username, e.g. octocat"
+           aria-label="GitHub username" autocomplete="off" required>
+    <button type="submit">Look up</button>
+  </form>
+
+  <div id="status" class="msg" role="status">Enter a username to see their profile and repositories.</div>
+
+  <section id="profile" class="profile" hidden></section>
+
+  <div id="tools" class="tools" hidden>
+    <input id="filter" type="search" placeholder="Filter repositories" aria-label="Filter repositories">
+    <select id="sort" aria-label="Sort repositories">
+      <option value="updated">Recently updated</option>
+      <option value="stars">Most stars</option>
+      <option value="name">Name (A–Z)</option>
+    </select>
+  </div>
+  <ul id="repos"></ul>
+</main>
+
+<script>
+  const API = "https://api.github.com";
+  const $ = (id) => document.getElementById(id);
+
+  // Language colours for the dot beside each repo; anything unknown falls back to grey.
+  const LANG_COLORS = {
+    JavaScript: "#f1e05a", TypeScript: "#3178c6", Java: "#b07219", Kotlin: "#a97bff",
+    Python: "#3572a5", HTML: "#e34c26", CSS: "#563d7c", "C#": "#178600", Dart: "#00b4ab",
+    Swift: "#f05138", PHP: "#4f5d95", Shell: "#89e051"
+  };
+
+  let allRepos = [];
+
+  // Show a message in the status box; pass isError to style it as a failure.
+  function setStatus(text, isError = false) {
+    const box = $("status");
+    box.textContent = text;
+    box.classList.toggle("error", isError);
+    box.hidden = !text;
+  }
+
+  // Wraps fetch so we can turn GitHub's HTTP failures into readable messages.
+  // Unauthenticated requests are capped at 60/hour per IP, which shows up as a 403.
+  async function getJSON(path) {
+    const res = await fetch(API + path, { headers: { Accept: "application/vnd.github+json" } });
+    if (res.status === 404) throw new Error("No GitHub user with that name. Check the spelling and try again.");
+    if (res.status === 403 || res.status === 429) {
+      throw new Error("GitHub's request limit was reached. Wait a few minutes and try again.");
+    }
+    if (!res.ok) throw new Error("GitHub returned an error (" + res.status + "). Try again shortly.");
+    return res.json();
+  }
+
+  // Build the profile card with textContent only, so user-supplied bios can never inject HTML.
+  function renderProfile(u) {
+    const card = $("profile");
+    card.replaceChildren();
+
+    const img = document.createElement("img");
+    img.src = u.avatar_url;
+    img.alt = "Avatar of " + u.login;
+
+    const info = document.createElement("div");
+    const name = document.createElement("h2");
+    name.textContent = u.name || u.login;
+    const handle = document.createElement("p");
+    handle.className = "handle";
+    const link = document.createElement("a");
+    link.href = u.html_url; link.target = "_blank"; link.rel = "noopener";
+    link.textContent = "@" + u.login;
+    handle.append(link);
+    info.append(name, handle);
+
+    [u.bio, u.location, u.company].filter(Boolean).forEach((line) => {
+      const p = document.createElement("p");
+      p.textContent = line;
+      info.append(p);
+    });
+
+    const stats = document.createElement("div");
+    stats.className = "stats";
+    [["Repos", u.public_repos], ["Followers", u.followers], ["Following", u.following]].forEach(([label, n]) => {
+      const s = document.createElement("div");
+      const b = document.createElement("b"); b.textContent = n.toLocaleString();
+      const l = document.createElement("span"); l.textContent = label;
+      s.append(b, l);
+      stats.append(s);
+    });
+    info.append(stats);
+
+    card.append(img, info);
+    card.hidden = false;
+  }
+
+  // Apply the current filter text and sort choice, then redraw the list.
+  function renderRepos() {
+    const q = $("filter").value.trim().toLowerCase();
+    const sort = $("sort").value;
+
+    const shown = allRepos
+      .filter((r) => !q || r.name.toLowerCase().includes(q) || (r.description || "").toLowerCase().includes(q))
+      .sort((a, b) => {
+        if (sort === "stars") return b.stargazers_count - a.stargazers_count;
+        if (sort === "name") return a.name.localeCompare(b.name);
+        return new Date(b.pushed_at) - new Date(a.pushed_at);
+      });
+
+    const list = $("repos");
+    list.replaceChildren();
+
+    if (!shown.length) {
+      setStatus(allRepos.length ? "No repositories match that filter." : "This user has no public repositories yet.");
+      return;
+    }
+    setStatus("");
+
+    shown.forEach((r) => {
+      const li = document.createElement("li");
+      const a = document.createElement("a");
+      a.className = "repo"; a.href = r.html_url; a.target = "_blank"; a.rel = "noopener";
+
+      const h = document.createElement("h3"); h.textContent = r.name;
+      a.append(h);
+
+      if (r.description) {
+        const p = document.createElement("p"); p.textContent = r.description;
+        a.append(p);
+      }
+
+      const meta = document.createElement("div");
+      meta.className = "meta";
+      if (r.language) {
+        const lang = document.createElement("span");
+        const dot = document.createElement("span");
+        dot.className = "dot";
+        dot.style.background = LANG_COLORS[r.language] || "";
+        lang.append(dot, r.language);
+        meta.append(lang);
+      }
+      const stars = document.createElement("span"); stars.textContent = "★ " + r.stargazers_count;
+      const forks = document.createElement("span"); forks.textContent = "Forks " + r.forks_count;
+      const when = document.createElement("span");
+      when.textContent = "Updated " + new Date(r.pushed_at).toLocaleDateString();
+      meta.append(stars, forks, when);
+
+      a.append(meta);
+      li.append(a);
+      list.append(li);
+    });
+  }
+
+  async function lookUp(username) {
+    setStatus("Loading…");
+    $("profile").hidden = true;
+    $("tools").hidden = true;
+    $("repos").replaceChildren();
+
+    try {
+      // Fetch both at once; the profile and repo list don't depend on each other.
+      // per_page=100 is GitHub's maximum, which covers most accounts without paging.
+      const [user, repos] = await Promise.all([
+        getJSON("/users/" + encodeURIComponent(username)),
+        getJSON("/users/" + encodeURIComponent(username) + "/repos?per_page=100&sort=pushed")
+      ]);
+      allRepos = repos;
+      renderProfile(user);
+      $("tools").hidden = false;
+      renderRepos();
+    } catch (err) {
+      // fetch() itself rejects on network failure, so cover that case with a friendlier message too.
+      setStatus(err instanceof TypeError ? "Couldn't reach GitHub. Check your connection." : err.message, true);
+    }
+  }
+
+  $("search-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const name = $("username").value.trim();
+    if (name) lookUp(name);
+  });
+  $("filter").addEventListener("input", renderRepos);
+  $("sort").addEventListener("change", renderRepos);
+</script>
+</body>
+</html>
